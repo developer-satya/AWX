@@ -1,0 +1,227 @@
+---
+# =============================================================================
+# package_inventory_report.yml
+#
+# Purpose : Collect package state/version details from all Ubuntu servers in
+#           the inventory and produce ONE consolidated CSV report
+#           (used by app teams to track patching / updates).
+#
+# Output  : CSV columns
+#           report_time, hostname, server_ip, os, kernel, app_name, state,
+#           installed_version, candidate_version, update_available
+#
+# AWX     : Designed for AWX running on k8s (job runs inside an Execution
+#           Environment pod). Because that pod is ephemeral, the report is
+#           delivered via:
+#             1. Job stdout   (Download button in AWX UI gives the CSV lines)
+#             2. set_stats    (CSV stored as job artifact -> visible in job
+#                              details / usable in workflow next nodes)
+#             3. File on disk (report_dir - mount a PVC/NFS there for
+#                              persistence, optional)
+#             4. E-mail attachment (optional, set report_mail_to)
+#
+# Extra vars (all optional except packages_to_check):
+#   packages_to_check : list  -> ["nginx","openssl"]
+#                       or comma-separated string -> "nginx,openssl,curl"
+#   include_candidate : true/false  (show latest version available in apt repos)
+#   report_dir        : directory for CSV file (default /tmp/pkg_reports)
+#   report_mail_to    : e-mail address (leave empty to skip mail)
+#
+# No privilege escalation is needed (read-only checks).
+# Requirement on targets: python3-apt (default on Ubuntu).
+# =============================================================================
+
+- name: Package inventory report for Ubuntu servers
+  hosts: all
+  gather_facts: false
+  become: false
+  any_errors_fatal: false
+  ignore_unreachable: false
+
+  vars:
+    # ---- user inputs (override via AWX survey / extra vars) ----
+    packages_to_check:
+      - openssl
+      - curl
+    include_candidate: true
+    report_dir: /tmp/pkg_reports
+    report_save_to_disk: true
+
+    # ---- optional mail settings ----
+    report_mail_to: ""
+    report_mail_from: "awx-reports@example.com"
+    report_mail_host: "smtp.example.com"
+    report_mail_port: 25
+
+    # ---- internal ----
+    # Accept list OR comma separated string (handy for AWX survey)
+    pkg_list: >-
+      {{ (packages_to_check.split(',') | map('trim') | reject('equalto','') | list)
+         if packages_to_check is string else packages_to_check }}
+
+    csv_columns:
+      - report_time
+      - hostname
+      - server_ip
+      - os
+      - kernel
+      - app_name
+      - state
+      - installed_version
+      - candidate_version
+      - update_available
+
+  tasks:
+    # ------------------------------------------------------------------ #
+    # 1. Per-host data collection
+    # ------------------------------------------------------------------ #
+    - name: Validate that at least one package was supplied
+      ansible.builtin.assert:
+        that:
+          - pkg_list | length > 0
+        fail_msg: "packages_to_check is empty. Provide at least one package name."
+      run_once: true
+
+    - name: Gather minimal + network facts (hostname, OS, kernel, IP)
+      ansible.builtin.setup:
+        gather_subset:
+          - min
+          - network
+
+    - name: Gather installed package facts (dpkg/apt)
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Get latest available (candidate) version from apt repos
+      ansible.builtin.command: "apt-cache policy {{ pkg }}"
+      loop: "{{ pkg_list }}"
+      loop_control:
+        loop_var: pkg
+      register: apt_policy
+      changed_when: false
+      failed_when: false
+      when: include_candidate | bool
+
+    - name: Reset per-host report rows
+      ansible.builtin.set_fact:
+        pkg_report_rows: []
+
+    - name: Build report rows for this host
+      ansible.builtin.set_fact:
+        pkg_report_rows: "{{ pkg_report_rows + [ row ] }}"
+      loop: "{{ pkg_list }}"
+      loop_control:
+        loop_var: pkg
+      vars:
+        _installed: >-
+          {{ ansible_facts.packages[pkg] | default([])
+             | map(attribute='version') | unique | list }}
+        _policy_out: >-
+          {{ apt_policy.results | default([])
+             | selectattr('pkg', 'equalto', pkg)
+             | map(attribute='stdout', default='')
+             | first | default('') }}
+        _candidate: >-
+          {{ (_policy_out | regex_search('Candidate:\s*(\S+)', '\1') | first)
+             if (_policy_out | regex_search('Candidate:\s*(\S+)')) else '' }}
+        row:
+          report_time: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+          hostname: "{{ ansible_facts.hostname | default(inventory_hostname) }}"
+          server_ip: >-
+            {{ ansible_facts.default_ipv4.address
+               | default(ansible_host | default(inventory_hostname)) }}
+          os: "{{ ansible_facts.distribution | default('') }} {{ ansible_facts.distribution_version | default('') }}"
+          kernel: "{{ ansible_facts.kernel | default('') }}"
+          app_name: "{{ pkg }}"
+          state: "{{ 'present' if _installed | length > 0 else 'absent' }}"
+          installed_version: "{{ _installed | join(';') }}"
+          candidate_version: "{{ _candidate if _candidate != '(none)' else '' }}"
+          update_available: >-
+            {{ 'yes' if (_installed | length > 0
+                         and _candidate not in ['', '(none)']
+                         and _candidate not in _installed)
+               else ('no' if _installed | length > 0 else 'n/a') }}
+
+    # ------------------------------------------------------------------ #
+    # 2. Consolidation - runs ONCE, builds the single report
+    # ------------------------------------------------------------------ #
+    - name: Consolidate rows from all hosts (unreachable/failed hosts included)
+      ansible.builtin.set_fact:
+        all_rows: >-
+          {{ (all_rows | default([])) +
+             (hostvars[item].pkg_report_rows | default([{
+                'report_time': now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'hostname': item,
+                'server_ip': hostvars[item].ansible_host | default(item),
+                'os': '',
+                'kernel': '',
+                'app_name': pkg_list | join(';'),
+                'state': 'UNREACHABLE_OR_FAILED',
+                'installed_version': '',
+                'candidate_version': '',
+                'update_available': ''
+             }])) }}
+      loop: "{{ ansible_play_hosts_all }}"
+      run_once: true
+
+    - name: Render CSV content
+      ansible.builtin.set_fact:
+        csv_text: |
+          {{ csv_columns | join(',') }}
+          {% for r in all_rows %}
+          {% for c in csv_columns %}"{{ (r[c] | default('') | string | trim) | replace('"', '""') }}"{{ ',' if not loop.last }}{% endfor %}{{ '' }}
+          {% endfor %}
+      run_once: true
+
+    - name: Print CSV in job output (downloadable from AWX job stdout)
+      ansible.builtin.debug:
+        msg: "{{ csv_text.split('\n') | reject('equalto', '') | list }}"
+      run_once: true
+
+    - name: Store CSV as job artifact (visible in AWX job details / workflows)
+      ansible.builtin.set_stats:
+        data:
+          pkg_inventory_csv: "{{ csv_text }}"
+        per_host: false
+        aggregate: false
+      run_once: true
+
+    # ------------------------------------------------------------------ #
+    # 3. Optional delivery: file on disk and/or e-mail
+    # ------------------------------------------------------------------ #
+    - name: Save CSV file (on the AWX execution node/pod, delegated to localhost)
+      when: report_save_to_disk | bool
+      delegate_to: localhost
+      run_once: true
+      block:
+        - name: Ensure report directory exists
+          ansible.builtin.file:
+            path: "{{ report_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Write consolidated CSV report
+          ansible.builtin.copy:
+            dest: "{{ report_dir }}/pkg_report_{{ now(utc=true).strftime('%Y%m%d_%H%M%S') }}.csv"
+            content: "{{ csv_text }}"
+            mode: "0644"
+          register: report_file
+
+        - name: Show report file location
+          ansible.builtin.debug:
+            msg: "Report written to {{ report_file.dest }}"
+
+    - name: E-mail the CSV report (optional)
+      community.general.mail:
+        host: "{{ report_mail_host }}"
+        port: "{{ report_mail_port }}"
+        from: "{{ report_mail_from }}"
+        to: "{{ report_mail_to }}"
+        subject: "Package inventory report - {{ now(utc=true).strftime('%Y-%m-%d') }}"
+        body: "Attached is the package inventory/patch status report for packages: {{ pkg_list | join(', ') }}."
+        attach: "{{ report_file.dest }}"
+      when:
+        - report_mail_to | length > 0
+        - report_save_to_disk | bool
+      delegate_to: localhost
+      run_once: true
