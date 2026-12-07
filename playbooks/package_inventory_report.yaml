@@ -191,7 +191,7 @@
     # ------------------------------------------------------------------ #
     - name: Save CSV file (on the AWX execution node/pod, delegated to localhost)
       when: report_save_to_disk | bool
-      delegate_to: localhost
+      delegate_to: 10.149.226.208
       run_once: true
       block:
         - name: Ensure report directory exists
