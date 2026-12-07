@@ -211,17 +211,17 @@
           ansible.builtin.debug:
             msg: "Report written to {{ report_file.dest }}"
 
-    - name: E-mail the CSV report (optional)
-      community.general.mail:
-        host: "{{ report_mail_host }}"
-        port: "{{ report_mail_port }}"
-        from: "{{ report_mail_from }}"
-        to: "{{ report_mail_to }}"
-        subject: "Package inventory report - {{ now(utc=true).strftime('%Y-%m-%d') }}"
-        body: "Attached is the package inventory/patch status report for packages: {{ pkg_list | join(', ') }}."
-        attach: "{{ report_file.dest }}"
-      when:
-        - report_mail_to | length > 0
-        - report_save_to_disk | bool
-      delegate_to: localhost
-      run_once: true
+    # - name: E-mail the CSV report (optional)
+    #   community.general.mail:
+    #     host: "{{ report_mail_host }}"
+    #     port: "{{ report_mail_port }}"
+    #     from: "{{ report_mail_from }}"
+    #     to: "{{ report_mail_to }}"
+    #     subject: "Package inventory report - {{ now(utc=true).strftime('%Y-%m-%d') }}"
+    #     body: "Attached is the package inventory/patch status report for packages: {{ pkg_list | join(', ') }}."
+    #     attach: "{{ report_file.dest }}"
+    #   when:
+    #     - report_mail_to | length > 0
+    #     - report_save_to_disk | bool
+    #   delegate_to: localhost
+    #   run_once: true
