@@ -1,0 +1,161 @@
+---
+# =============================================================================
+# installed_software_report.yml
+#
+# Purpose : List the software/packages installed on all Ubuntu servers in the
+#           inventory and produce ONE consolidated CSV report.
+#
+# How     : - `apt-mark showmanual`  -> packages explicitly installed by a
+#                                       person/automation (not pulled in as
+#                                       dependencies)
+#           - package_facts (dpkg)   -> installed version of each package
+#
+# Output CSV columns:
+#   report_time, hostname, server_ip, os, kernel, app_name,
+#   installed_version, install_type (manual|auto)
+#
+# Extra vars (all optional):
+#   manual_only          : true (default) -> only manually installed packages
+#                          false          -> ALL installed packages
+#   package_name_filter  : regex to limit packages, e.g. "^(nginx|openssl)"
+#   print_to_stdout      : true (default) print CSV in AWX job output
+#   report_save_to_disk  : true (default) write the CSV file
+#   report_server        : where to write the file. "localhost" = AWX EE pod
+#                          (ephemeral) or an IP/hostname of a storage server
+#                          (same AWX machine credential is used)
+#   report_dir           : directory for the CSV file (default /tmp/pkg_reports)
+#   report_become        : true if report_dir on report_server needs sudo
+#
+# AWX notes (on-prem k8s): the EE pod is ephemeral, so the CSV is also
+# available via job stdout (Download button) and as job artifact
+# `installed_software_csv` (set_stats). No privilege escalation is needed on
+# the targets. Targets need python3-apt (default on Ubuntu).
+# =============================================================================
+
+- name: Installed software report for Ubuntu servers
+  hosts: all
+  gather_facts: false
+  become: false
+
+  vars:
+    manual_only: true
+    package_name_filter: ""
+    print_to_stdout: true
+
+    report_save_to_disk: true
+    report_server: localhost
+    report_dir: /tmp/pkg_reports
+    report_become: false
+
+    csv_columns:
+      - report_time
+      - hostname
+      - server_ip
+      - os
+      - kernel
+      - app_name
+      - installed_version
+      - install_type
+
+  tasks:
+    # ------------------------------------------------------------------ #
+    # 1. Per-host data collection
+    # ------------------------------------------------------------------ #
+    - name: Gather minimal + network facts (hostname, OS, kernel, IP)
+      ansible.builtin.setup:
+        gather_subset:
+          - min
+          - network
+
+    - name: List manually installed packages (apt-mark showmanual)
+      ansible.builtin.command: apt-mark showmanual
+      register: apt_manual
+      changed_when: false
+
+    - name: Gather installed package facts (versions)
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Build CSV rows for this host
+      ansible.builtin.set_fact:
+        host_csv: |
+          {% set pk = ansible_facts.packages %}
+          {% set manual = _manual %}
+          {% set ts = _ts %}
+          {% for n in _names %}
+          "{{ ts }}","{{ _host }}","{{ _ip }}","{{ _os }}","{{ _kernel }}","{{ n }}","{{ pk[n.split(':')[0]] | default([]) | map(attribute='version') | unique | join(';') | replace('"', '""') }}","{{ 'manual' if n.split(':')[0] in manual else 'auto' }}"
+          {% endfor %}
+      vars:
+        _ts: "{{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}"
+        _host: "{{ ansible_facts.hostname | default(inventory_hostname) }}"
+        _ip: >-
+          {{ ansible_facts.default_ipv4.address
+             | default(ansible_host | default(inventory_hostname)) }}
+        _os: "{{ ansible_facts.distribution | default('') }} {{ ansible_facts.distribution_version | default('') }}"
+        _kernel: "{{ ansible_facts.kernel | default('') }}"
+        _manual: >-
+          {{ apt_manual.stdout_lines | default([])
+             | map('trim') | map('regex_replace', ':.*$', '')
+             | reject('equalto', '') | list }}
+        _all_names: >-
+          {{ (apt_manual.stdout_lines | default([]) | map('trim') | reject('equalto', '') | sort | list)
+             if (manual_only | bool)
+             else (ansible_facts.packages.keys() | list | sort) }}
+        _names: >-
+          {{ (_all_names | select('search', package_name_filter) | list)
+             if (package_name_filter | length > 0) else _all_names }}
+
+    # ------------------------------------------------------------------ #
+    # 2. Consolidation - runs ONCE, builds the single report
+    # ------------------------------------------------------------------ #
+    - name: Consolidate CSV from all hosts (unreachable/failed hosts included)
+      ansible.builtin.set_fact:
+        csv_text: |
+          {% set ns = namespace(lines=[]) %}
+          {% set ts = now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') %}
+          {% for h in ansible_play_hosts_all %}
+          {% set fallback = '"' ~ ts ~ '","' ~ h ~ '","' ~ (hostvars[h].ansible_host | default(h)) ~ '","","","UNREACHABLE_OR_FAILED","",""' %}
+          {% set ns.lines = ns.lines + [ hostvars[h].host_csv | default(fallback) | trim ] %}
+          {% endfor %}
+          {{ ([csv_columns | join(',')] + ns.lines) | select | join('\n') }}
+      run_once: true
+
+    - name: Print CSV in job output (downloadable from AWX job stdout)
+      ansible.builtin.debug:
+        msg: "{{ csv_text.split('\n') | reject('equalto', '') | list }}"
+      run_once: true
+      when: print_to_stdout | bool
+
+    - name: Store CSV as job artifact (visible in AWX job details / workflows)
+      ansible.builtin.set_stats:
+        data:
+          installed_software_csv: "{{ csv_text }}"
+        per_host: false
+        aggregate: false
+      run_once: true
+
+    # ------------------------------------------------------------------ #
+    # 3. Save CSV file
+    # ------------------------------------------------------------------ #
+    - name: Save CSV file on report server
+      when: report_save_to_disk | bool
+      delegate_to: "{{ report_server }}"
+      become: "{{ report_become | bool }}"
+      run_once: true
+      block:
+        - name: Ensure report directory exists
+          ansible.builtin.file:
+            path: "{{ report_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Write consolidated CSV report
+          ansible.builtin.copy:
+            dest: "{{ report_dir }}/installed_software_{{ now(utc=true).strftime('%Y%m%d_%H%M%S') }}.csv"
+            content: "{{ csv_text }}"
+            mode: "0644"
+          register: report_file
+
+        - name: Show report file location
+          ansible.builtin.debug:
+            msg: "Report written to {{ report_file.dest }} on {{ report_server }}"
