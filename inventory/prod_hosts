@@ -1,3 +1,6 @@
+[jump_host]
+10.73.23.125
+
 [isolated_prod_hosts]
 10.73.6.35
 10.73.6.38
