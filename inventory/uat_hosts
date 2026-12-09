@@ -1,3 +1,6 @@
+[jump_host]
+10.73.23.125
+
 [isolated_uat_hosts]
 10.73.7.21
 10.73.7.22
