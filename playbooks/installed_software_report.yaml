@@ -35,6 +35,7 @@
 - name: Installed software report for Ubuntu servers
   hosts: all
   gather_facts: false
+  ignore_unreachable: true
   become: false
 
   vars:
