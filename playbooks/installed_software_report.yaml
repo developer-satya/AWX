@@ -152,7 +152,7 @@
 
         - name: Write consolidated CSV report
           ansible.builtin.copy:
-            dest: "{{ report_dir }}/installed_software_{{ now(utc=true).strftime('%Y%m%d_%H%M%S') }}.csv"
+            dest: "{{ report_dir }}/{{ awx_inventory_name | default('local') | regex_replace('[^A-Za-z0-9_.-]', '_') }}_installed_software_{{ now(utc=true).strftime('%Y%m%d_%H%M%S') }}.csv"
             content: "{{ csv_text }}"
             mode: "0644"
           register: report_file
